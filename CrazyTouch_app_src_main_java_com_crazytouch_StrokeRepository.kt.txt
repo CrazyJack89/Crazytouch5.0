@@ -1,0 +1,62 @@
+package com.crazytouch
+
+import android.content.Context
+import android.graphics.PointF
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+class StrokeRepository(context: Context) {
+    private val directory = File(context.filesDir, "stroke_projects").apply { mkdirs() }
+
+    fun save(strokeSet: StrokeSet): File {
+        val safeName = strokeSet.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val file = File(directory, "$safeName.json")
+        val root = JSONObject()
+        root.put("name", strokeSet.name)
+        root.put("sourceWidth", strokeSet.sourceWidth)
+        root.put("sourceHeight", strokeSet.sourceHeight)
+        val allStrokes = JSONArray()
+        strokeSet.strokes.forEach { stroke ->
+            val points = JSONArray()
+            stroke.forEach { point ->
+                points.put(JSONObject().put("x", point.x).put("y", point.y))
+            }
+            allStrokes.put(points)
+        }
+        root.put("strokes", allStrokes)
+        file.writeText(root.toString())
+        return file
+    }
+
+    fun list(): List<StrokeSet> =
+        directory.listFiles { file -> file.extension == "json" }
+            ?.mapNotNull { load(it) }
+            ?.sortedBy { it.name.lowercase() }
+            ?: emptyList()
+
+    fun load(file: File): StrokeSet? = try {
+        val root = JSONObject(file.readText())
+        val allStrokes = root.getJSONArray("strokes")
+        val strokes = (0 until allStrokes.length()).map { strokeIndex ->
+            val points = allStrokes.getJSONArray(strokeIndex)
+            (0 until points.length()).map { pointIndex ->
+                val point = points.getJSONObject(pointIndex)
+                PointF(point.getDouble("x").toFloat(), point.getDouble("y").toFloat())
+            }
+        }
+        StrokeSet(
+            root.getString("name"),
+            root.getInt("sourceWidth"),
+            root.getInt("sourceHeight"),
+            strokes
+        )
+    } catch (_: Exception) {
+        null
+    }
+
+    fun delete(strokeSet: StrokeSet) {
+        val safeName = strokeSet.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        File(directory, "$safeName.json").delete()
+    }
+}

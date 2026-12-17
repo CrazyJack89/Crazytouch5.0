@@ -1,0 +1,140 @@
+package com.crazytouch
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.max
+import kotlin.math.min
+
+class CropOverlayView(context: Context) : View(context) {
+    val cropRect = Rect(100, 300, 980, 1500)
+    private val dimPaint = Paint().apply { color = 0x99000000.toInt() }
+    private val clearPaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private val borderPaint = Paint().apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 4f
+        color = Color.WHITE
+    }
+    private val handlePaint = Paint().apply { color = Color.WHITE }
+    private var dragging = false
+    private enum class DragMode {
+        MOVE,
+        TOP_LEFT,
+        TOP_RIGHT,
+        BOTTOM_LEFT,
+        BOTTOM_RIGHT,
+        NONE
+    }
+    private var dragMode = DragMode.NONE
+    private var startX = 0f
+    private var startY = 0f
+    private var originalRect = Rect()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val offscreen = canvas.saveLayer(
+            0f,
+            0f,
+            width.toFloat(),
+            height.toFloat(),
+            null
+        )
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), dimPaint)
+        canvas.drawRect(
+            cropRect.left.toFloat(),
+            cropRect.top.toFloat(),
+            cropRect.right.toFloat(),
+            cropRect.bottom.toFloat(),
+            clearPaint
+        )
+        canvas.restoreToCount(offscreen)
+        canvas.drawRect(cropRect, borderPaint)
+        val radius = 18f
+        for (x in listOf(cropRect.left.toFloat(), cropRect.right.toFloat())) {
+            for (y in listOf(cropRect.top.toFloat(), cropRect.bottom.toFloat())) {
+                canvas.drawCircle(x, y, radius, handlePaint)
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val x = event.x
+                val y = event.y
+                val edge = 48f
+                dragMode = when {
+                    kotlin.math.abs(x - cropRect.left) < edge &&
+                        kotlin.math.abs(y - cropRect.top) < edge -> DragMode.TOP_LEFT
+                    kotlin.math.abs(x - cropRect.right) < edge &&
+                        kotlin.math.abs(y - cropRect.top) < edge -> DragMode.TOP_RIGHT
+                    kotlin.math.abs(x - cropRect.left) < edge &&
+                        kotlin.math.abs(y - cropRect.bottom) < edge -> DragMode.BOTTOM_LEFT
+                    kotlin.math.abs(x - cropRect.right) < edge &&
+                        kotlin.math.abs(y - cropRect.bottom) < edge -> DragMode.BOTTOM_RIGHT
+                    cropRect.contains(x.toInt(), y.toInt()) -> DragMode.MOVE
+                    else -> DragMode.NONE
+                }
+                dragging = dragMode != DragMode.NONE
+                startX = event.x
+                startY = event.y
+                originalRect.set(cropRect)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> if (dragging) {
+                val dx = (event.x - startX).toInt()
+                val dy = (event.y - startY).toInt()
+                when (dragMode) {
+                    DragMode.MOVE -> cropRect.set(
+                        max(0, originalRect.left + dx),
+                        max(0, originalRect.top + dy),
+                        min(width, originalRect.right + dx),
+                        min(height, originalRect.bottom + dy)
+                    )
+                    DragMode.TOP_LEFT -> cropRect.set(
+                        max(0, originalRect.left + dx),
+                        max(0, originalRect.top + dy),
+                        originalRect.right,
+                        originalRect.bottom
+                    )
+                    DragMode.TOP_RIGHT -> cropRect.set(
+                        originalRect.left,
+                        max(0, originalRect.top + dy),
+                        min(width, originalRect.right + dx),
+                        originalRect.bottom
+                    )
+                    DragMode.BOTTOM_LEFT -> cropRect.set(
+                        max(0, originalRect.left + dx),
+                        originalRect.top,
+                        originalRect.right,
+                        min(height, originalRect.bottom + dy)
+                    )
+                    DragMode.BOTTOM_RIGHT -> cropRect.set(
+                        originalRect.left,
+                        originalRect.top,
+                        min(width, originalRect.right + dx),
+                        min(height, originalRect.bottom + dy)
+                    )
+                    else -> Unit
+                }
+                if (cropRect.right <= cropRect.left) {
+                    cropRect.right = cropRect.left + 1
+                }
+                if (cropRect.bottom <= cropRect.top) {
+                    cropRect.bottom = cropRect.top + 1
+                }
+                invalidate()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragging = false
+        }
+        return true
+    }
+}

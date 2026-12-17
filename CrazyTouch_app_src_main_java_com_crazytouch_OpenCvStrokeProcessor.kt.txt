@@ -1,0 +1,86 @@
+package com.crazytouch
+
+import android.graphics.Bitmap
+import android.graphics.PointF
+import org.opencv.android.OpenCVLoader
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import kotlin.math.abs
+
+class OpenCvStrokeProcessor {
+    fun initialize(): Boolean = OpenCVLoader.initDebug()
+
+    fun extract(bitmap: Bitmap, cannyLow: Double, cannyHigh: Double,
+                epsilon: Double, minLength: Int): StrokeSet {
+        val rgba = Mat()
+        val gray = Mat()
+        val blurred = Mat()
+        val edges = Mat()
+        org.opencv.android.Utils.bitmapToMat(bitmap, rgba)
+        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+        Imgproc.GaussianBlur(gray, blurred, Size(5.0, 5.0), 1.4)
+        Imgproc.Canny(blurred, edges, cannyLow, cannyHigh)
+
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        Imgproc.findContours(
+            edges,
+            contours,
+            hierarchy,
+            Imgproc.RETR_LIST,
+            Imgproc.CHAIN_APPROX_SIMPLE
+        )
+
+        val strokes = contours
+            .map { contour ->
+                val length = Imgproc.arcLength(
+                    MatOfPoint2f(*contour.toArray()),
+                    false
+                )
+                val approximated = MatOfPoint2f()
+                Imgproc.approxPolyDP(
+                    MatOfPoint2f(*contour.toArray()),
+                    approximated,
+                    epsilon,
+                    false
+                )
+                length to approximated
+            }
+            .filter { it.first >= minLength }
+            .sortedByDescending { it.first }
+            .map { (_, approximated) ->
+                val points = approximated.toArray().map { PointF(it.x.toFloat(), it.y.toFloat()) }
+                optimizePath(points)
+            }
+            .filter { it.size >= 2 }
+
+        rgba.release()
+        gray.release()
+        blurred.release()
+        edges.release()
+        hierarchy.release()
+
+        return StrokeSet("Tracciato", bitmap.width, bitmap.height, strokes)
+    }
+
+    private fun optimizePath(points: List<PointF>): List<PointF> {
+        if (points.size < 3) return points
+        val result = ArrayList<PointF>()
+        result.add(points.first())
+        for (i in 1 until points.size - 1) {
+            val previous = points[i - 1]
+            val current = points[i]
+            val next = points[i + 1]
+            val dx = abs(current.x - (previous.x + next.x) / 2f)
+            val dy = abs(current.y - (previous.y + next.y) / 2f)
+            if (dx + dy > 0.15f) result.add(current)
+        }
+        result.add(points.last())
+        return result
+    }
+}

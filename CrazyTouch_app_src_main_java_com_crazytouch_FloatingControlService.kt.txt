@@ -1,0 +1,379 @@
+package com.crazytouch
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import org.opencv.android.Utils
+import java.io.File
+
+class FloatingControlService : Service() {
+    companion object {
+        var isRunning = false
+        private var projectionIntent: Intent? = null
+
+        fun setProjectionIntent(intent: Intent?) {
+            projectionIntent = intent
+        }
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var controlView: LinearLayout
+    private var cropView: CropOverlayView? = null
+    private lateinit var panelParams: WindowManager.LayoutParams
+    private lateinit var repository: StrokeRepository
+    private var activeStrokeSet: StrokeSet? = null
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var projectedWidth = 0
+    private var projectedHeight = 0
+    private var paused = false
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        repository = StrokeRepository(this)
+        startForegroundNotification()
+        createFloatingPanel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int =
+        START_STICKY
+
+    override fun onDestroy() {
+        removeViews()
+        virtualDisplay?.release()
+        mediaProjection?.stop()
+        mediaProjection = null
+        isRunning = false
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun startForegroundNotification() {
+        val channelId = "crazytouch_capture"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "CrazyTouch overlay",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+        val notification: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("CrazyTouch attivo")
+            .setContentText("Overlay e cattura schermo disponibili")
+            .setSmallIcon(android.R.drawable.ic_menu_edit)
+            .setOngoing(true)
+            .build()
+        startForeground(101, notification)
+    }
+
+    private fun createFloatingPanel() {
+        controlView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 16, 16, 16)
+            setBackgroundColor(0xEE202124.toInt())
+        }
+
+        panelParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 24
+            y = 120
+        }
+
+        val actions = linkedMapOf(
+            "Area" to { showCropOverlay() },
+            "Analizza" to { analyzeCapture() },
+            "Play" to { playDrawing() },
+            "Pausa" to { pauseDrawing() },
+            "Stop" to { stopDrawing() },
+            "Salva" to { saveDrawing() },
+            "Carica" to { loadDrawing() },
+            "Chiudi" to { stopSelf() }
+        )
+        actions.forEach { (label, action) ->
+            controlView.addView(Button(this).apply {
+                text = label
+                setOnClickListener { action() }
+            })
+        }
+
+        makeDraggable(controlView, panelParams)
+        windowManager.addView(controlView, panelParams)
+    }
+
+    private fun makeDraggable(view: View, params: WindowManager.LayoutParams) {
+        var startX = 0
+        var startY = 0
+        var initialX = 0
+        var initialY = 0
+        view.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX.toInt()
+                    startY = event.rawY.toInt()
+                    initialX = params.x
+                    initialY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = initialX - (event.rawX - startX).toInt()
+                    params.y = initialY + (event.rawY - startY).toInt()
+                    windowManager.updateViewLayout(view, params)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun showCropOverlay() {
+        if (cropView != null) {
+            hideCropOverlay()
+            return
+        }
+        val view = CropOverlayView(this)
+        val metrics = resources.displayMetrics
+        val params = WindowManager.LayoutParams(
+            metrics.widthPixels,
+            metrics.heightPixels,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else WindowManager.LayoutParams.TYPE_PHONE,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        cropView = view
+        windowManager.addView(view, params)
+    }
+
+    private fun hideCropOverlay() {
+        cropView?.let { windowManager.removeView(it) }
+        cropView = null
+    }
+
+    private fun ensureMediaProjection(): MediaProjection? {
+        if (mediaProjection != null) return mediaProjection
+        val intent = projectionIntent ?: return null
+        val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                as MediaProjectionManager
+        mediaProjection = manager.getMediaProjection(
+            android.app.Activity.RESULT_OK,
+            intent
+        )
+        return mediaProjection
+    }
+
+    private fun analyzeCapture() {
+        val crop = cropView?.cropRect
+        if (crop == null) {
+            Toast.makeText(this, "Prima seleziona l'area", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val projection = ensureMediaProjection()
+        if (projection == null) {
+            Toast.makeText(this, "Autorizza prima la cattura schermo", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val metrics = resources.displayMetrics
+        projectedWidth = metrics.widthPixels
+        projectedHeight = metrics.heightPixels
+        val density = metrics.densityDpi
+        imageReader = ImageReader.newInstance(
+            projectedWidth,
+            projectedHeight,
+            PixelFormat.RGBA_8888,
+            2
+        )
+        virtualDisplay = projection.createVirtualDisplay(
+            "CrazyTouchCapture",
+            projectedWidth,
+            projectedHeight,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader!!.surface,
+            null,
+            null
+        )
+
+        imageReader!!.setOnImageAvailableListener({ reader ->
+            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val planes = image.planes
+            val buffer = planes[0].buffer
+            val pixelStride = planes[0].pixelStride
+            val rowStride = planes[0].rowStride
+            val rowPadding = rowStride - pixelStride * projectedWidth
+            val bitmap = Bitmap.createBitmap(
+                projectedWidth + rowPadding / pixelStride,
+                projectedHeight,
+                Bitmap.Config.ARGB_8888
+            )
+            bitmap.copyPixelsFromBuffer(buffer)
+            image.close()
+
+            val cropped = Bitmap.createBitmap(
+                bitmap,
+                crop.left.coerceIn(0, bitmap.width - 1),
+                crop.top.coerceIn(0, bitmap.height - 1),
+                (crop.width()).coerceAtMost(bitmap.width - crop.left),
+                (crop.height()).coerceAtMost(bitmap.height - crop.top)
+            )
+            virtualDisplay?.release()
+            virtualDisplay = null
+
+            Thread {
+                val processor = OpenCvStrokeProcessor()
+                val strokeSet = if (processor.initialize()) {
+                    processor.extract(cropped, 50.0, 150.0, 1.5, 18)
+                } else {
+                    StrokeSet("Tracciato", cropped.width, cropped.height, emptyList())
+                }
+                activeStrokeSet = strokeSet
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        this,
+                        "Tracciato: ${strokeSet.strokes.size} contorni",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }.start()
+            hideCropOverlay()
+        }, Handler(Looper.getMainLooper()))
+    }
+
+    private fun playDrawing() {
+        val strokeSet = activeStrokeSet
+        if (strokeSet == null) {
+            Toast.makeText(this, "Nessun tracciato caricato", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val crop = cropView?.cropRect
+            ?: if (activeStrokeSet != null)
+                android.graphics.Rect(
+                    100,
+                    300,
+                    resources.displayMetrics.widthPixels - 100,
+                    resources.displayMetrics.heightPixels - 300
+                )
+            else return
+        val scaled = strokeSet.scaledTo(crop)
+        CrazyTouchAccessibilityService.instance?.playStrokes(scaled, 8)
+            ?: Toast.makeText(
+                this,
+                "Attiva il servizio di accessibilità",
+                Toast.LENGTH_LONG
+            ).show()
+    }
+
+    private fun pauseDrawing() {
+        val service = CrazyTouchAccessibilityService.instance
+        if (service == null) return
+        paused = !paused
+        if (paused) service.pauseDrawing() else service.resumeDrawing()
+        Toast.makeText(
+            this,
+            if (paused) "Disegno in pausa" else "Disegno ripreso",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun stopDrawing() {
+        CrazyTouchAccessibilityService.instance?.stopDrawing()
+    }
+
+    private fun saveDrawing() {
+        val strokeSet = activeStrokeSet ?: return
+        val input = EditText(this).apply { hint = "Nome tracciato" }
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Salva tracciato")
+            .setView(input)
+            .setPositiveButton("Salva") { _, _ ->
+                val name = input.text.toString().ifBlank { "Tracciato" }
+                val saved = strokeSet.copy(name = name)
+                repository.save(saved)
+                activeStrokeSet = saved
+                Toast.makeText(this, "Salvato: $name", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Annulla", null)
+            .create()
+        dialog.window?.setType(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else WindowManager.LayoutParams.TYPE_PHONE
+        )
+        dialog.show()
+    }
+
+    private fun loadDrawing() {
+        val saved = repository.list()
+        if (saved.isEmpty()) {
+            Toast.makeText(this, "Archivio vuoto", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val names = saved.map { it.name }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Carica tracciato")
+            .setItems(names) { _, index ->
+                activeStrokeSet = saved[index]
+                Toast.makeText(
+                    this,
+                    "Caricato: ${saved[index].name}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
+            .window
+            ?.setType(
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else WindowManager.LayoutParams.TYPE_PHONE
+            )
+    }
+
+    private fun removeViews() {
+        hideCropOverlay()
+        if (::controlView.isInitialized) {
+            try {
+                windowManager.removeView(controlView)
+            } catch (_: Exception) {
+            }
+        }
+    }
+}

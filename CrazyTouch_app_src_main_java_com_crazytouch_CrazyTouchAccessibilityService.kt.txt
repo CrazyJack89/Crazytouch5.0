@@ -1,0 +1,92 @@
+package com.crazytouch
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.view.accessibility.AccessibilityEvent
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
+
+class CrazyTouchAccessibilityService : AccessibilityService() {
+    companion object {
+        var isEnabled: Boolean = false
+            private set
+        var instance: CrazyTouchAccessibilityService? = null
+            private set
+    }
+
+    private val stopped = AtomicBoolean(false)
+    private val paused = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onServiceConnected() {
+        isEnabled = true
+        instance = this
+        serviceInfo = AccessibilityServiceInfo().apply {
+            eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
+            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onInterrupt() = Unit
+
+    override fun onDestroy() {
+        isEnabled = false
+        instance = null
+        super.onDestroy()
+    }
+
+    fun pauseDrawing() {
+        paused.set(true)
+    }
+
+    fun resumeDrawing() {
+        paused.set(false)
+    }
+
+    fun stopDrawing() {
+        stopped.set(true)
+    }
+
+    fun playStrokes(strokes: List<List<android.graphics.PointF>>, durationPerStroke: Long) {
+        stopped.set(false)
+        paused.set(false)
+        Thread {
+            for (stroke in strokes) {
+                if (stopped.get()) break
+                while (paused.get() && !stopped.get()) {
+                    Thread.sleep(30)
+                }
+                if (stopped.get()) break
+                if (stroke.size < 2) continue
+
+                val path = Path()
+                path.moveTo(stroke.first().x, stroke.first().y)
+                for (i in 1 until stroke.size) {
+                    path.lineTo(stroke[i].x, stroke[i].y)
+                }
+
+                val duration = (durationPerStroke * stroke.size).coerceIn(80, 60_000)
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                    .build()
+
+                val latch = java.util.concurrent.CountDownLatch(1)
+                mainHandler.post {
+                    dispatchGesture(gesture, object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) =
+                            latch.countDown()
+                        override fun onCancelled(gestureDescription: GestureDescription?) =
+                            latch.countDown()
+                    }, null)
+                }
+                latch.await()
+                Thread.sleep(180)
+            }
+        }.start()
+    }
+}

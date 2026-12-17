@@ -1,0 +1,28 @@
+package com.crazytouch
+
+import android.graphics.PointF
+import android.graphics.Rect
+
+data class StrokeSet(
+    val name: String,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val strokes: List<List<PointF>>
+) {
+    fun scaledTo(target: Rect): List<List<PointF>> {
+        if (sourceWidth <= 0 || sourceHeight <= 0) return strokes
+        val scale = minOf(
+            target.width().toFloat() / sourceWidth,
+            target.height().toFloat() / sourceHeight
+        )
+        val drawnWidth = sourceWidth * scale
+        val drawnHeight = sourceHeight * scale
+        val offsetX = target.left + (target.width() - drawnWidth) / 2f
+        val offsetY = target.top + (target.height() - drawnHeight) / 2f
+        return strokes.map { stroke ->
+            stroke.map { point ->
+                PointF(offsetX + point.x * scale, offsetY + point.y * scale)
+            }
+        }
+    }
+}
